@@ -1238,6 +1238,120 @@ def render_encounter_log(client, records, user_id, profile, is_admin):
                 st.caption(f'Próximo contacto: {entry["proxima_fecha"]}')
 
 
+def invoke_professional_admin_function(client, payload):
+    """Llama a una Edge Function protegida; la clave administrativa queda en Supabase."""
+    supabase_url = st.secrets.get("SUPABASE_URL", "").strip().rstrip("/")
+    anon_key = st.secrets.get("SUPABASE_KEY", "").strip()
+    if not supabase_url or not anon_key:
+        raise ValueError("Falta la configuración pública de Supabase.")
+    session = client.auth.get_session()
+    access_token = session.get("access_token") if isinstance(session, dict) else getattr(session, "access_token", None)
+    if not access_token:
+        raise ValueError("La sesión venció. Cierra sesión y vuelve a ingresar.")
+    request = urllib.request.Request(
+        supabase_url + "/functions/v1/manage-professional",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"apikey": anon_key, "Authorization": "Bearer " + access_token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            result = json.loads(exc.read().decode("utf-8") or "{}")
+            message = result.get("error") or result.get("message")
+        except Exception:
+            message = None
+        raise RuntimeError(message or "Supabase no pudo completar la solicitud.") from None
+    except (urllib.error.URLError, TimeoutError):
+        raise RuntimeError("No se pudo conectar con la administración de Supabase.") from None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RuntimeError((result.get("error") if isinstance(result, dict) else None) or "La solicitud no fue confirmada.")
+    return result
+
+
+def render_staff_access_manager(client):
+    """Permite a administración invitar y habilitar profesionales."""
+    st.markdown('<div class="section-label">Administración del equipo</div>', unsafe_allow_html=True)
+    st.subheader("Usuarios y accesos")
+    st.caption("Invita profesionales, habilita cuentas existentes y controla su acceso a la aplicación.")
+    try:
+        profiles = client.table("staff_profiles").select("user_id,display_name,role,active").order("display_name").execute().data or []
+    except Exception:
+        st.error("No se pudo cargar la lista del equipo.")
+        return
+    professionals = [row for row in profiles if row.get("role") == "professional"]
+    if professionals:
+        st.markdown("### Equipo profesional")
+        st.dataframe(pd.DataFrame([{"Profesional": row.get("display_name") or "Sin nombre", "Acceso": "Activo" if row.get("active") else "Desactivado"} for row in professionals]), use_container_width=True, hide_index=True)
+        for row in professionals:
+            with st.container(border=True):
+                col_name, col_status, col_action = st.columns([3, 1.2, 1.5])
+                col_name.markdown("**" + (row.get("display_name") or "Profesional") + "**")
+                col_status.caption("Acceso activo" if row.get("active") else "Acceso desactivado")
+                action = "Desactivar acceso" if row.get("active") else "Habilitar acceso"
+                if col_action.button(action, key="staff_toggle_" + str(row["user_id"])):
+                    try:
+                        client.table("staff_profiles").update({"active": not bool(row.get("active"))}).eq("user_id", row["user_id"]).eq("role", "professional").execute()
+                        st.success("Acceso actualizado para " + (row.get("display_name") or "la persona profesional") + ".")
+                        st.rerun()
+                    except Exception:
+                        st.error("No se pudo cambiar el acceso. Inténtalo de nuevo.")
+    else:
+        st.info("Todavía no hay profesionales registrados.")
+
+    invite_tab, enable_tab = st.tabs(["Invitar profesional", "Habilitar cuenta existente"])
+    options = ["Enfermería", "Medicina", "Terapia ocupacional", "Psicología", "Trabajo social", "Otra profesión"]
+    with invite_tab:
+        st.markdown("#### Crear acceso nuevo")
+        st.caption("La persona recibirá un correo para aceptar la invitación y crear su contraseña.")
+        with st.form("invite_professional_form"):
+            new_name = st.text_input("Nombre y apellido", max_chars=120)
+            new_email = st.text_input("Correo electrónico", max_chars=254)
+            new_profession = st.selectbox("Profesión", options, key="invite_profession")
+            new_other = st.text_input("Especifica si elegiste otra profesión", max_chars=80)
+            send_invite = st.form_submit_button("Enviar invitación", type="primary")
+        if send_invite:
+            email = new_email.strip().lower()
+            profession = new_other.strip() if new_profession == "Otra profesión" else new_profession
+            if not new_name.strip() or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                st.error("Escribe el nombre y un correo electrónico válido.")
+            elif not profession:
+                st.error("Indica la profesión para continuar.")
+            else:
+                try:
+                    invoke_professional_admin_function(client, {"action": "invite", "email": email, "display_name": new_name.strip(), "profession": profession})
+                    st.success("Invitación enviada a " + email + ". El perfil quedó habilitado.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+    with enable_tab:
+        st.markdown("#### Habilitar una cuenta ya invitada")
+        st.caption("Úsalo si la cuenta ya existe en Supabase, pero aún no tiene perfil en la aplicación.")
+        with st.form("enable_existing_professional_form"):
+            existing_name = st.text_input("Nombre y apellido", max_chars=120, key="existing_professional_name")
+            existing_email = st.text_input("Correo de la cuenta", max_chars=254, key="existing_professional_email")
+            existing_profession = st.selectbox("Profesión", options, key="existing_profession")
+            existing_other = st.text_input("Especifica si elegiste otra profesión", max_chars=80, key="existing_profession_other")
+            enable_existing = st.form_submit_button("Habilitar profesional", type="primary")
+        if enable_existing:
+            email = existing_email.strip().lower()
+            profession = existing_other.strip() if existing_profession == "Otra profesión" else existing_profession
+            if not existing_name.strip() or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                st.error("Escribe el nombre y el correo con que se creó la cuenta.")
+            elif not profession:
+                st.error("Indica la profesión para continuar.")
+            else:
+                try:
+                    invoke_professional_admin_function(client, {"action": "enable_existing", "email": email, "display_name": existing_name.strip(), "profession": profession})
+                    st.success(existing_name.strip() + " quedó habilitada como profesional.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+
+
 def main():
     try:
         client = get_supabase_client()
@@ -1308,9 +1422,12 @@ def main():
             "Atenciones", "Seguimiento", "Informes PDF",
         ]
         if is_admin:
-            sections.append("Asignar fichas")
+            sections.extend(["Asignar fichas", "Equipo y accesos"])
         section = st.radio("Sección", sections, label_visibility="collapsed", key="hospital_navigation")
 
+    if section == "Equipo y accesos" and is_admin:
+        render_staff_access_manager(client)
+        return
     if section == "Nueva evaluación":
         render_entry_form(client, user_id, is_admin)
         return
